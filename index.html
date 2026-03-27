@@ -1,0 +1,490 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>Aura</title>
+  <style>
+    body {
+      margin: 0;
+      padding: 0;
+      background-color: #000;
+      color: #fff;
+      font-family: system-ui, -apple-system, sans-serif;
+      overflow: hidden;
+    }
+
+    #camera-feed {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100vw;
+      height: 100vh;
+      object-fit: cover;
+      /* Mirrored */
+      transform: scaleX(-1);
+      z-index: 1;
+    }
+
+    #overlay-canvas {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100vw;
+      height: 100vh;
+      z-index: 2;
+      pointer-events: none;
+    }
+
+    #hud {
+      position: absolute;
+      top: 20px;
+      left: 20px;
+      right: 20px;
+      z-index: 3;
+      display: flex;
+      justify-content: space-between;
+      pointer-events: none;
+      text-shadow: 1px 1px 2px rgba(0, 0, 0, 0.8);
+      font-weight: bold;
+      font-size: 1.2rem;
+    }
+
+    .badge {
+      background: rgba(0, 0, 0, 0.6);
+      padding: 6px 10px;
+      border-radius: 6px;
+      backdrop-filter: blur(4px);
+    }
+
+    #thermal-badge {
+      display: none;
+      color: #ff9800;
+      margin-left: 10px;
+    }
+
+    #banner {
+      position: absolute;
+      bottom: 30px;
+      left: 50%;
+      transform: translateX(-50%);
+      width: 90%;
+      max-width: 400px;
+      text-align: center;
+      background: rgba(0, 0, 0, 0.8);
+      padding: 12px;
+      border-radius: 8px;
+      z-index: 3;
+      font-size: 1rem;
+      pointer-events: none;
+      border: 1px solid rgba(255, 255, 255, 0.2);
+    }
+
+    #start-overlay {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 100vw;
+      height: 100vh;
+      z-index: 10;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: rgba(0, 0, 0, 0.9);
+      cursor: pointer;
+      font-size: 1.5rem;
+      font-weight: bold;
+      text-align: center;
+      padding: 20px;
+      box-sizing: border-box;
+    }
+  </style>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd"></script>
+</head>
+
+<body>
+
+  <video id="camera-feed" autoplay playsinline muted></video>
+  <canvas id="overlay-canvas"></canvas>
+
+  <div id="hud">
+    <div id="fps-counter" class="badge">FPS: --</div>
+    <div>
+      <span id="battery-indicator" class="badge">Bat: --%</span>
+      <span id="thermal-badge" class="badge">⚡ Low Power Mode</span>
+    </div>
+  </div>
+
+  <div id="banner">Aura is a secondary aid. Always use your cane.</div>
+
+  <div id="start-overlay">Initializing AI... Please wait.</div>
+
+  <script>
+    window.addEventListener('load', async () => {
+      const video = document.getElementById('camera-feed');
+      const canvas = document.getElementById('overlay-canvas');
+      const ctx = canvas.getContext('2d');
+      const overlayCanvas = document.getElementById('start-overlay');
+      const fpsCounter = document.getElementById('fps-counter');
+      const batteryIndicator = document.getElementById('battery-indicator');
+      const thermalBadge = document.getElementById('thermal-badge');
+
+      let model = null;
+      let audioCtx = null;
+      let isRunning = false;
+      let inferenceIntervalMs = 33; // ~30 FPS target
+
+      // Audio state
+      const activeOscillators = new Map(); // key: id, value: { osc, gain, pan, lastSeen }
+      const MAX_AUDIO_SOURCES = 3;
+
+      // No longer tracking previous frames as audio is continuous
+
+      // === CAMERA INIT ===
+      async function initCamera() {
+        try {
+          // Using user/front camera as it's typically mirrored by default and requested "mirrored"
+          const stream = await navigator.mediaDevices.getUserMedia({
+            video: { facingMode: 'user' },
+            audio: true
+          });
+          video.srcObject = stream;
+          return new Promise((resolve) => {
+            video.onloadeddata = () => {
+              resizeCanvas();
+              window.addEventListener('resize', resizeCanvas);
+              resolve();
+            };
+          });
+        } catch (e) {
+          console.error('Camera/Mic permission failed', e);
+          overlayCanvas.innerText = 'Camera/Microphone permissions denied. Please allow to use Aura.';
+          throw e;
+        }
+      }
+
+      function resizeCanvas() {
+        canvas.width = window.innerWidth;
+        canvas.height = window.innerHeight;
+      }
+
+      // === ML MODEL LOAD ===
+      async function loadModel() {
+        try {
+          model = await cocoSsd.load();
+          console.log('COCO-SSD loaded');
+        } catch (e) {
+          console.error('Model failed to load', e);
+          throw e;
+        }
+      }
+
+      // === AUDIO ENGINE ===
+      function initAudio() {
+        if (!audioCtx) {
+          const AudioContext = window.AudioContext || window.webkitAudioContext;
+          audioCtx = new AudioContext();
+
+          const listener = audioCtx.listener;
+          if (listener.forwardX) {
+            listener.forwardX.value = 0;
+            listener.forwardY.value = 0;
+            listener.forwardZ.value = -1;
+            listener.upX.value = 0;
+            listener.upY.value = 1;
+            listener.upZ.value = 0;
+          } else if (listener.setOrientation) {
+            listener.setOrientation(0, 0, -1, 0, 1, 0);
+          }
+        }
+        if (audioCtx.state === 'suspended') {
+          audioCtx.resume();
+        }
+      }
+
+      overlayCanvas.addEventListener('pointerdown', () => {
+        if (!model) return; // Wait for model
+        initAudio();
+        overlayCanvas.style.display = 'none';
+        if (!isRunning) {
+          isRunning = true;
+          detectionLoop();
+        }
+      });
+
+      function sonifyObject(id, distance, azimuth) {
+        if (!audioCtx) return;
+
+        const now = performance.now();
+        let sourceGroup = activeOscillators.get(id);
+
+        // Update existing and debounce
+        if (sourceGroup) {
+          updateAudioGroup(sourceGroup, distance, azimuth);
+          sourceGroup.lastSeen = now;
+          return;
+        }
+
+        // Limit simultaneous sounds to prevent sensory overload
+        if (activeOscillators.size >= MAX_AUDIO_SOURCES) return;
+
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+
+        // Strict Stereo Panning for explicit left/right separation
+        let panNode;
+        if (audioCtx.createStereoPanner) {
+          panNode = audioCtx.createStereoPanner();
+        } else {
+          panNode = audioCtx.createPanner();
+          panNode.panningModel = 'equalpower';
+        }
+
+        osc.type = 'sine';
+
+        // frequency: f(distance) = rises up to ~500Hz as object gets closer (distance decreases)
+        const freq = 120 + (400 / distance);
+        osc.frequency.value = freq;
+
+        // volume: slower drop-off so far objects are still audible (just quieter)
+        const vol = Math.min(1.0, 1.2 / Math.sqrt(distance));
+        gain.gain.value = vol;
+
+        // hard panning: pan = azimuth -> [-1 = left, +1 = right]
+        if (panNode.pan) {
+          panNode.pan.value = Math.max(-1, Math.min(1, azimuth));
+        } else {
+          panNode.setPosition(azimuth, 0, 1 - Math.abs(azimuth));
+        }
+
+        osc.connect(gain);
+        gain.connect(panNode);
+        panNode.connect(audioCtx.destination);
+        osc.start();
+
+        activeOscillators.set(id, { osc, gain, pan: panNode, lastSeen: now });
+      }
+
+      function updateAudioGroup(group, distance, azimuth) {
+        const freq = 120 + (400 / distance);
+        group.osc.frequency.setTargetAtTime(freq, audioCtx.currentTime, 0.1);
+
+        const vol = Math.min(1.0, 1.2 / Math.sqrt(distance));
+        group.gain.gain.setTargetAtTime(vol, audioCtx.currentTime, 0.1);
+
+        if (group.pan.pan) {
+          group.pan.pan.setTargetAtTime(Math.max(-1, Math.min(1, azimuth)), audioCtx.currentTime, 0.1);
+        } else {
+          group.pan.setPosition(azimuth, 0, 1 - Math.abs(azimuth));
+        }
+      }
+
+      function cleanupAudio() {
+        const now = performance.now();
+        for (const [id, group] of activeOscillators.entries()) {
+          if (now - group.lastSeen > 200) { // Keep alive 200ms
+            group.osc.stop();
+            group.osc.disconnect();
+            activeOscillators.delete(id);
+          }
+        }
+      }
+
+      function playThermalAlert() {
+        if (!audioCtx) return;
+        const osc = audioCtx.createOscillator();
+        const gain = audioCtx.createGain();
+        osc.type = 'square'; // distinct tone
+        osc.connect(gain);
+        gain.connect(audioCtx.destination);
+
+        const now = audioCtx.currentTime;
+        osc.frequency.setValueAtTime(880, now);
+        osc.frequency.setTargetAtTime(660, now + 0.3, 0.1);
+        osc.frequency.setTargetAtTime(440, now + 0.6, 0.1);
+
+        gain.gain.setValueAtTime(0.3, now);
+        gain.gain.setTargetAtTime(0, now + 1.0, 0.1);
+
+        osc.start(now);
+        osc.stop(now + 1.5);
+      }
+
+      // === THERMAL WATCHDOG ===
+      let frameCount = 0;
+      let lastFpsTime = performance.now();
+      let fpsHistory = [];
+      let isLowPowerMode = false;
+
+      function updateWatchdog(now) {
+        frameCount++;
+        if (now - lastFpsTime >= 1000) {
+          const fps = frameCount;
+          fpsCounter.innerText = `FPS: ${fps}`;
+          fpsHistory.push(fps);
+          if (fpsHistory.length > 3) fpsHistory.shift();
+
+          // If average FPS < 15 for 3 seconds
+          if (fpsHistory.length === 3 && fpsHistory.every(f => f < 15) && !isLowPowerMode) {
+            isLowPowerMode = true;
+            inferenceIntervalMs = 100; // 10 FPS
+            playThermalAlert();
+            thermalBadge.style.display = 'inline';
+          }
+
+          frameCount = 0;
+          lastFpsTime = now;
+        }
+      }
+
+      // Battery API
+      if (navigator.getBattery) {
+        navigator.getBattery().then(bat => {
+          const updateBat = () => batteryIndicator.innerText = `Bat: ${Math.round(bat.level * 100)}%`;
+          updateBat();
+          bat.addEventListener('levelchange', updateBat);
+        });
+      } else {
+        batteryIndicator.style.display = 'none';
+      }
+
+      // === HUD RENDER ===
+      function drawBbox(prediction, distance) {
+        // We must map video coordinates to canvas coordinates (cover vs contain etc).
+        // The video object-fit is 'cover'. Calculating perfect coordinates for 'cover' can be complex.
+        // For simplicity, we assume the canvas perfectly overlays the video via identical scaling,
+        // but object-fit: cover means the video might be cropped.
+        // Let's use video dimensions for simplicity to draw relative to exactly what's seen.
+        const videoRatio = video.videoWidth / video.videoHeight;
+        const canvasRatio = canvas.width / canvas.height;
+
+        let renderWidth, renderHeight, xOffset, yOffset;
+        if (canvasRatio > videoRatio) {
+          // Canvas is wider. Video height is scaled up more.
+          renderWidth = canvas.width;
+          renderHeight = canvas.width / videoRatio;
+          xOffset = 0;
+          yOffset = (canvas.height - renderHeight) / 2;
+        } else {
+          renderHeight = canvas.height;
+          renderWidth = canvas.height * videoRatio;
+          xOffset = (canvas.width - renderWidth) / 2;
+          yOffset = 0;
+        }
+
+        const scaleX = renderWidth / video.videoWidth;
+        const scaleY = renderHeight / video.videoHeight;
+
+        const [bx, by, bw, bh] = prediction.bbox;
+
+        // Scale bbox to canvas physical render space
+        const x = (bx * scaleX) + xOffset;
+        const y = (by * scaleY) + yOffset;
+        const width = bw * scaleX;
+        const height = bh * scaleY;
+
+        // View is mirrored horizontally. Mirror X coordinates for drawing.
+        const mirroredX = canvas.width - x - width;
+
+        let color = '#4caf50'; // Green > 4
+        if (distance < 2) {
+          color = '#f44336'; // Red < 2 (close)
+        } else if (distance < 4) {
+          color = '#ffeb3b'; // Yellow 2-4 (mid)
+        }
+
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 4;
+        ctx.strokeRect(mirroredX, y, width, height);
+
+        ctx.fillStyle = color;
+        ctx.font = '18px sans-serif';
+        ctx.fillText(`${prediction.class} (${Math.round(prediction.score * 100)}%) D:${distance.toFixed(1)}`, mirroredX, y > 18 ? y - 5 : 18);
+      }
+
+      // === DETECTION LOOP ===
+      let lastInferenceTime = 0;
+
+      async function detectionLoop() {
+        if (!isRunning) return;
+        requestAnimationFrame(detectionLoop);
+
+        const now = performance.now();
+        updateWatchdog(now);
+
+        if (now - lastInferenceTime < inferenceIntervalMs) {
+          return; // throttle
+        }
+        lastInferenceTime = now;
+
+        if (!model || video.readyState !== 4) return;
+
+        // Run inference
+        const predictions = await model.detect(video);
+
+        // Clear canvas
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+        const yMinBound = video.videoHeight * 0.2;
+        const yMaxBound = video.videoHeight * 0.8;
+
+        const currentFrameBboxes = new Map();
+
+        predictions.forEach(p => {
+          // Require at least 55% model confidence to filter out false positives ("ceiling fan as airplane")
+          if (p.score < 0.55) return;
+
+          const [bx, by, bw, bh] = p.bbox;
+          const bboxArea = bw * bh;
+          const frameArea = video.videoWidth * video.videoHeight;
+          const normalizedArea = bboxArea / frameArea;
+
+          // Distance calculation: slower falloff. 1.0 = taking up whole screen, larger = further away.
+          const distance = 1.0 / Math.sqrt(normalizedArea);
+
+          // === DEPTH + AZIMUTH MATH ===
+          const centerX = bx + (bw / 2);
+          const halfWidth = video.videoWidth / 2;
+
+          // Because video is mirrored visually, the visual center X is flipped
+          const visualCenterX = video.videoWidth - centerX;
+          const azimuth = (visualCenterX - halfWidth) / halfWidth; // [-1, +1]
+
+          drawBbox(p, distance);
+
+          // Filtering: center 60% vertically
+          const centerY = by + (bh / 2);
+          if (centerY < yMinBound || centerY > yMaxBound) {
+            return; // Skip sonification for floor/ceiling objects
+          }
+
+          // Track pseudo-ID (class + coarse quadrant to handle duplicates)
+          const qX = Math.floor((centerX / video.videoWidth) * 3);
+          const qY = Math.floor((centerY / video.videoHeight) * 3);
+          const id = `${p.class}_${qX}_${qY}`;
+
+          currentFrameBboxes.set(id, bboxArea);
+
+          // Continuous sonification: sonify all objects in our vertical corridor
+          sonifyObject(id, distance, azimuth);
+        });
+
+        // Drop old audio nodes
+        cleanupAudio();
+      }
+
+      // Init sequence
+      Promise.all([initCamera(), loadModel()]).then(() => {
+        console.log('Setup complete');
+        overlayCanvas.innerText = "Aura Ready.\nTap to Begin.";
+      }).catch(e => {
+        overlayCanvas.innerText = "Initialization Failed.";
+      });
+
+    });
+  </script>
+</body>
+
+</html>
