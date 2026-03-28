@@ -1,6 +1,6 @@
 # Aura
 
-Aura is a zero-click, auto-starting spatial audio web application designed as a secondary aid for the visually impaired. It runs entirely in the browser using vanilla HTML/CSS/JS and leverages TensorFlow.js (COCO-SSD) to perform real-time object detection, which is instantly translated into spatial auditory cues.
+Aura is a zero click, auto-starting spatial audio web application designed as a secondary aid for the visually impaired. It runs entirely in the browser using vanilla HTML/CSS/JS and leverages TensorFlow.js (COCO-SSD) to perform real time object detection, which is instantly translated into spatial auditory cues.
 
 ## Core Features
 - **Zero-Click Initialization**: Overcomes modern browser autoplay restrictions via a single full-screen listening overlay on load, immediately activating the camera and audio engines.
